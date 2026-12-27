@@ -456,6 +456,7 @@ def get_version():
 
 def is_official_agent_zero_repo() -> bool:
     """Return True when origin points to agent0ai/agent-zero."""
+    repo = None
     try:
         repo = Repo(files.get_base_dir())
         if not repo.remotes:
@@ -477,10 +478,16 @@ def is_official_agent_zero_repo() -> bool:
         )
     except Exception:
         return False
+    finally:
+        if repo is not None:
+            repo.close()
 
 
 def clone_repo(url: str, dest: str, token: str | None = None, *options: str):
-    """Clone a git repository. Uses http.extraHeader for token auth (never stored in URL/config)."""
+    """Clone a git repository. Uses http.extraHeader for token auth (never stored in URL/config).
+
+    The caller owns the returned Repo and must close it.
+    """
     cmd = ['git']
     
     if token:
@@ -533,14 +540,19 @@ def _project_repo(path: str | Path) -> Repo:
     """Open a project folder's repository even when another Linux user owns its files.
 
     A sandbox or the host user creates files under their own user; Git would otherwise refuse the folder.
+    The caller owns the returned Repo and must close it.
     """
     repo = Repo(path, expand_vars=False)
     count = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
-    repo.git.update_environment(**{
-        "GIT_CONFIG_COUNT": str(count + 1),
-        f"GIT_CONFIG_KEY_{count}": "safe.directory",
-        f"GIT_CONFIG_VALUE_{count}": str(repo.working_tree_dir or path),
-    })
+    try:
+        repo.git.update_environment(**{
+            "GIT_CONFIG_COUNT": str(count + 1),
+            f"GIT_CONFIG_KEY_{count}": "safe.directory",
+            f"GIT_CONFIG_VALUE_{count}": str(repo.working_tree_dir or path),
+        })
+    except BaseException:
+        repo.close()
+        raise
     return repo
 
 
@@ -596,62 +608,66 @@ def update_repo(repo_path: str, auto_stash: bool = True) -> Repo:
     changes to tracked files, those changes are stashed before the rebase and
     reapplied afterwards. If they conflict with the update, the repo and local
     edits are restored to their original state before `DirtyTreeConflictError`
-    is raised.
+    is raised. On success, the caller owns the returned Repo and must close it.
     """
     repo = Repo(repo_path)
-    if repo.bare:
-        raise ValueError(f"Repository at {repo_path} is bare and cannot be updated.")
-
-    if repo.head.is_detached:
-        raise ValueError("Repository HEAD is detached.")
-
-    if any(os.path.exists(os.path.join(repo.git_dir, name)) for name in (
-        "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
-    )):
-        raise ValueError("A Git operation is already in progress. Finish or abort it before updating.")
-
-    tracking_branch = repo.active_branch.tracking_branch()
-    if tracking_branch is None:
-        raise ValueError("Current branch has no tracking remote branch.")
-
-    env = os.environ.copy()
-    env['GIT_TERMINAL_PROMPT'] = '0'
-
-    dirty_files = _list_dirty_tracked_files(repo) if auto_stash else []
-    original_head = repo.head.commit.hexsha
-    if dirty_files:
-        stash_msg = f"a0-auto-stash-{int(time.time())}"
-        repo.git.stash("push", "-m", stash_msg, "--", *dirty_files)
-
-    def restore_original_state():
-        repo.git.reset("--hard", original_head)
-        if dirty_files:
-            repo.git.stash("pop", "--index")
-
     try:
-        with repo.git.custom_environment(**env):
-            repo.remotes[tracking_branch.remote_name].fetch(tracking_branch.remote_head)
-            repo.git.rebase("--no-autostash", "--no-update-refs", tracking_branch.path)
-    except Exception as error:
-        conflicting_files = sorted(repo.index.unmerged_blobs())
+        if repo.bare:
+            raise ValueError(f"Repository at {repo_path} is bare and cannot be updated.")
+
+        if repo.head.is_detached:
+            raise ValueError("Repository HEAD is detached.")
+
         if any(os.path.exists(os.path.join(repo.git_dir, name)) for name in (
-            "rebase-merge", "rebase-apply",
+            "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
         )):
-            repo.git.rebase("--abort")
+            raise ValueError("A Git operation is already in progress. Finish or abort it before updating.")
+
+        tracking_branch = repo.active_branch.tracking_branch()
+        if tracking_branch is None:
+            raise ValueError("Current branch has no tracking remote branch.")
+
+        env = os.environ.copy()
+        env['GIT_TERMINAL_PROMPT'] = '0'
+
+        dirty_files = _list_dirty_tracked_files(repo) if auto_stash else []
+        original_head = repo.head.commit.hexsha
         if dirty_files:
-            restore_original_state()
-        if conflicting_files:
-            raise DirtyTreeConflictError(conflicting_files) from error
-        raise
+            stash_msg = f"a0-auto-stash-{int(time.time())}"
+            repo.git.stash("push", "-m", stash_msg, "--", *dirty_files)
 
-    if dirty_files:
+        def restore_original_state():
+            repo.git.reset("--hard", original_head)
+            if dirty_files:
+                repo.git.stash("pop", "--index")
+
         try:
-            repo.git.stash("pop")
+            with repo.git.custom_environment(**env):
+                repo.remotes[tracking_branch.remote_name].fetch(tracking_branch.remote_head)
+                repo.git.rebase("--no-autostash", "--no-update-refs", tracking_branch.path)
         except Exception as error:
-            conflicting_files = sorted(repo.index.unmerged_blobs()) or dirty_files
-            restore_original_state()
-            raise DirtyTreeConflictError(conflicting_files) from error
+            conflicting_files = sorted(repo.index.unmerged_blobs())
+            if any(os.path.exists(os.path.join(repo.git_dir, name)) for name in (
+                "rebase-merge", "rebase-apply",
+            )):
+                repo.git.rebase("--abort")
+            if dirty_files:
+                restore_original_state()
+            if conflicting_files:
+                raise DirtyTreeConflictError(conflicting_files) from error
+            raise
 
+        if dirty_files:
+            try:
+                repo.git.stash("pop")
+            except Exception as error:
+                conflicting_files = sorted(repo.index.unmerged_blobs()) or dirty_files
+                restore_original_state()
+                raise DirtyTreeConflictError(conflicting_files) from error
+
+    except BaseException:
+        repo.close()
+        raise
     return repo
 
 
